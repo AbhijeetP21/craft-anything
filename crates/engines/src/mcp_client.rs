@@ -11,13 +11,16 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::ChildStdin;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 /// The protocol version we ask for; servers may answer with an older one they support.
 const PROTOCOL: &str = "2025-06-18";
 /// Largest single message we accept from a server.
 const MAX_LINE: usize = 16 * 1024 * 1024;
+
+/// How often a wait for a server looks whether the call was cancelled.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
 
 /// How to start a local server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,7 +283,7 @@ impl Transport for Stdio {
             if left.is_zero() {
                 return Err(ToolError::new(ErrorCode::TimedOut, "no answer in time"));
             }
-            let line = match self.lines.recv_timeout(left.min(Duration::from_millis(200))) {
+            let line = match self.lines.recv_timeout(left.min(CANCEL_POLL)) {
                 Ok(l) => l,
                 Err(RecvTimeoutError::Timeout) if self.process.is_finished() => return Err(self.exited()),
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -401,7 +404,13 @@ impl Http {
                     req = req.header(k, v);
                 }
             }
-            let resp = req.send(body.as_str()).map_err(|e| {
+            // Sending returns only once the server starts to answer.
+            let (tx, sent) = channel();
+            let body = body.clone();
+            on_own_thread(move || {
+                let _ = tx.send(req.send(body));
+            })?;
+            let resp = received(&sent, cancelled)?.ok_or_else(|| ToolError::internal("the request's thread ended early"))?.map_err(|e| {
                 if matches!(e, ureq::Error::RequireHttpsOnly(_)) {
                     // This error carries the redirect URI, which can contain tokens or signed parameters.
                     return ToolError::new(ErrorCode::EngineMissing, format!("The {} plugin redirected to plain HTTP and was refused.", self.name))
@@ -490,7 +499,12 @@ impl Transport for Http {
         let late = || ToolError::new(ErrorCode::TimedOut, "no answer in time");
         let mut body = resp.into_body();
         if !event_stream {
-            let text = body.with_config().limit(MAX_LINE as u64).read_to_string().map_err(|e| if timed_out(&e) { late() } else { unreadable(&e) })?;
+            let (tx, read) = channel();
+            on_own_thread(move || {
+                let _ = tx.send(body.with_config().limit(MAX_LINE as u64).read_to_string());
+            })?;
+            let text = received(&read, cancelled)?.ok_or_else(|| ToolError::internal("the answer's thread ended early"))?;
+            let text = text.map_err(|e| if timed_out(&e) { late() } else { unreadable(&e) })?;
             let v: Value = serde_json::from_str(&text).map_err(|e| unreadable(&e))?;
             // A batch is allowed too.
             let found = match v {
@@ -500,9 +514,18 @@ impl Transport for Http {
             return found.ok_or_else(|| unreadable(&"it didn't answer the request"));
         }
         // Server-sent events: `data:` lines make up each event; the one answering us ends it.
-        let reader = std::io::BufReader::new(body.with_config().limit(MAX_LINE as u64).reader());
+        // A few lines at most are read ahead of us.
+        let (tx, lines) = sync_channel(16);
+        on_own_thread(move || {
+            for line in std::io::BufReader::new(body.with_config().limit(MAX_LINE as u64).reader()).lines() {
+                let last = line.is_err();
+                if tx.send(line).is_err() || last {
+                    break;
+                }
+            }
+        })?;
         let mut data = String::new();
-        for line in reader.lines() {
+        while let Some(line) = received(&lines, cancelled)? {
             if cancelled() {
                 return Err(ToolError::cancelled());
             }
@@ -522,6 +545,30 @@ impl Transport for Http {
         match serde_json::from_str::<Value>(data.trim()) {
             Ok(m) if answers(&m, id) => Ok(m),
             _ => Err(unreadable(&"the event stream ended without an answer")),
+        }
+    }
+}
+
+/// Run `wait`, which blocks until a remote server sends something, on a thread of its own, so a
+/// cancelled call doesn't wait for the server. A thread left behind then ends when the server
+/// answers, or at the request's own deadline.
+fn on_own_thread(wait: impl FnOnce() + Send + 'static) -> Result<(), ToolError> {
+    std::thread::Builder::new()
+        .name("mcp-http".into())
+        .spawn(wait)
+        .map(drop)
+        .map_err(|e| ToolError::internal(format!("couldn't start a thread for a plugin's answer: {e}")))
+}
+
+/// The next value from an [`on_own_thread`], `None` once it has ended, or an error as soon as the
+/// call is cancelled.
+fn received<T>(from: &Receiver<T>, cancelled: &dyn Fn() -> bool) -> Result<Option<T>, ToolError> {
+    loop {
+        match from.recv_timeout(CANCEL_POLL) {
+            Ok(value) => return Ok(Some(value)),
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(RecvTimeoutError::Timeout) if cancelled() => return Err(ToolError::cancelled()),
+            Err(RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -1239,6 +1286,28 @@ mod tests {
             server.join().unwrap();
             assert_eq!(err.code, ErrorCode::TimedOut, "{head}: {err:?}");
             assert!(took < Duration::from_secs(3), "{head}: took {took:?}");
+        }
+    }
+
+    /// A cancelled call ends at once, also when the server has sent nothing yet, or has begun an
+    /// answer and sends no more of it.
+    #[test]
+    fn a_call_is_cancelled_while_the_server_sends_nothing() {
+        for head in [
+            "",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\n\r\n",
+        ] {
+            let (url, stop, server) = silent_server(head);
+            let msg = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {}});
+            let started = Instant::now();
+            let cancelled = || started.elapsed() > Duration::from_millis(300);
+            let err = http_to(&url).request(&msg, 5, soon(Duration::from_secs(8)), &cancelled).err().unwrap();
+            let took = started.elapsed();
+            drop(stop);
+            server.join().unwrap();
+            assert_eq!(err.code, ErrorCode::Cancelled, "{head}: {err:?}");
+            assert!(took < Duration::from_secs(4), "{head}: took {took:?}");
         }
     }
 
