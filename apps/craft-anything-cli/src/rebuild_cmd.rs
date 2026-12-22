@@ -194,6 +194,9 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
         if cli.context.interrupt.is_set() {
             run.stop();
         }
+        // Asked before the events are taken: a run sends its last ones before it says it ended, so
+        // once it has, this poll has them all, however long printing the earlier ones took.
+        let running = run.is_running();
         for e in run.poll() {
             match e {
                 RunEvent::Step { step, text } => {
@@ -238,7 +241,7 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                 }
             }
         }
-        if !run.is_running() && run.poll().is_empty() {
+        if !running {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
