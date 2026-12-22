@@ -21,10 +21,10 @@ pub fn hover_t(ui: &Ui, resp: &Response) -> f32 {
     ui.ctx().animate_bool_with_time(resp.id.with("hover-t"), resp.hovered() || resp.has_focus(), 0.12)
 }
 
-/// The frame every text field uses: a field-coloured box with the edge every control has at
-/// rest, and roomy padding.
+/// The frame every text field uses: a field-coloured box with the 3:1 edge that shows where to
+/// type, and roomy padding.
 pub fn text_field_frame(t: &Tokens) -> Frame {
-    Frame::new().fill(t.field).stroke(Stroke::new(1.0, t.card_border)).corner_radius(t.r()).inner_margin(theme::pad::FIELD)
+    Frame::new().fill(t.field).stroke(Stroke::new(1.0, t.field_border)).corner_radius(t.r()).inner_margin(theme::pad::FIELD)
 }
 
 /// The text-field frame for dense panels (filters, offsets, forms).
@@ -1190,6 +1190,92 @@ mod tests {
         assert!(asked, "the window is asked for the clipboard's text");
         assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("key"))), "the box has the focus the paste goes to");
         assert!(h.query_by_label("Paste").is_none(), "the menu closes");
+    }
+
+    /// WCAG 1.4.11, on the edge that is painted: a text field, a dropdown and the prompt box keep
+    /// 3:1 against every surface they sit on, at rest, under the pointer and with keyboard focus.
+    #[test]
+    fn a_field_can_be_told_from_its_surface_in_every_state() {
+        use egui_kittest::kittest::Queryable;
+        use theme::ThemeKind;
+        #[derive(Clone, Copy, Debug)]
+        enum State {
+            Rest,
+            Hover,
+            Focus,
+        }
+        const NAMES: [&str; 3] = ["Field", "Choice", "Prompt"];
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            for surface in [t.canvas, t.card, t.chrome, t.raised] {
+                let mut first = true;
+                let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 300.0)).build_ui_state(
+                    |ui, (text, prompt): &mut (String, String)| {
+                        if std::mem::take(&mut first) {
+                            theme::install_fonts(ui.ctx());
+                            egui_extras::install_image_loaders(ui.ctx());
+                            ui.ctx().request_repaint();
+                            return;
+                        }
+                        theme::apply(ui.ctx(), kind);
+                        ui.painter().rect_filled(ui.ctx().content_rect(), 0.0, surface);
+                        let r = ui.add(field(ui, text, ""));
+                        named(r, NAMES[0]);
+                        let r = combo(ui, dropdown("choice"), 120.0, "One", |_| {}).response;
+                        named(r, NAMES[1]);
+                        let prompt_box = crate::prompt_box::PromptBox {
+                            name: NAMES[2],
+                            hint: String::new(),
+                            min_rows: 1,
+                            viewport_height: crate::prompt_box::ViewportHeight::Rows(1),
+                            text_height_limit: None,
+                            attach: None,
+                            previews: &[],
+                            stop_button: None,
+                            stopping: false,
+                            send: false,
+                            recall: false,
+                            history: None,
+                            font_size: theme::BODY,
+                        };
+                        crate::prompt_box::show(ui, prompt, &[], prompt_box);
+                        text_focus_ring(ui.ctx());
+                    },
+                    Default::default(),
+                );
+                h.run();
+                for name in NAMES {
+                    for state in [State::Rest, State::Hover, State::Focus] {
+                        h.hover_at(egui::pos2(399.0, 299.0));
+                        h.ctx.memory_mut(|m| m.stop_text_input());
+                        match state {
+                            State::Rest => {}
+                            State::Hover => h.get_by_label(name).hover(),
+                            State::Focus => h.get_by_label(name).focus(),
+                        }
+                        h.run();
+                        let at = h.get_by_label(name).rect();
+                        let edge = painted_edge(&h.output().shapes, at).unwrap_or_else(|| panic!("{name} has no edge"));
+                        let ratio = theme::contrast(edge, surface);
+                        assert!(ratio >= 3.0, "{kind:?} {name} {state:?} on {surface:?}: {edge:?} is {ratio:.2}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The colour of the last opaque edge painted around `at`, or around the box it sits in.
+    fn painted_edge(shapes: &[egui::epaint::ClippedShape], at: egui::Rect) -> Option<Color32> {
+        fn edges(shape: &egui::Shape, at: egui::Rect, out: &mut Vec<Color32>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| edges(s, at, out)),
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color.is_opaque() && r.rect.expand(1.0).contains_rect(at) => out.push(r.stroke.color),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|s| edges(&s.shape, at, &mut out));
+        out.last().copied()
     }
 
     /// #2488: the right press moves the cursor, so the menu keeps the selection made before it;
