@@ -3463,8 +3463,14 @@ Owner: open · Status: in progress
 - [x] `walk_dir` still reads each `.gitignore` whole, whatever its size: cap it like other input
       reads and say when one was skipped
       — claimed: AlexJoaquimPereira, branch bugfix/r3.11-gitignore-read-cap
-- [ ] The walk's limits are chosen, not measured (4,000,000 entries at most, 256 path bytes an
-      entry): time a walk at the ceiling on a real disk and measure what it holds
+- [x] The walk's limits were chosen, not measured (4,000,000 entries at most, 256 path bytes an
+      entry). Measured on Linux 6.18, ext4 on a 4-core cloud disk, with a tree of 4,009,500 empty
+      files whose paths average 47 bytes: a walk to the ceiling takes 60 s with cold caches and
+      25 s with warm ones, and the process peaks at 0.9 GB. `core_archive_show` lists 200,000 files
+      in 1.4 s and 0.2 GB, and stops at 1,000,000 entries after 8 s and 1 GB (#3132). Not measured
+      on Windows, macOS or a network drive
+- [x] An inventory looked through every folder it couldn't list once for each folder, so 40,000 of
+      them took 5 s (0.15 s now) (#3132)
 - [x] That walk still read a folder to its end to pick its first names in order (100,000 entries
       read for a limit of 2), and skipped entries that failed to read in silence: 64 failures in a
       row came back as an empty folder listed in full. A folder is now read only as far as the

@@ -12,6 +12,7 @@ use craft_anything_formats::{asar, zip};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -739,6 +740,8 @@ fn inventory_path_unlisted(path: &Path, limits: InvLimits, cancel: &CancelToken)
         entries.extend(walked.links.iter().map(|l| (l.as_str(), WalkEntry::Link)));
         entries.extend(walked.files.iter().map(|f| (f.rel.as_str(), WalkEntry::File(f))));
         entries.sort_by(|a, b| path_order(a.0, b.0));
+        // Looked up once for each folder, so many folders that can't be listed don't each cost a scan of them all.
+        let unlisted: HashMap<&str, &str> = walked.unlisted.iter().map(|(rel, reason)| (rel.as_str(), reason.as_str())).collect();
         let mut total = 0u64;
         for (rel, entry) in entries {
             cancel.check()?;
@@ -749,8 +752,8 @@ fn inventory_path_unlisted(path: &Path, limits: InvLimits, cancel: &CancelToken)
             }
             match entry {
                 WalkEntry::Dir => {
-                    let failed = walked.unlisted.iter().find(|(r, _)| r == rel);
-                    inv.add_marker(rel, "directory", 0, failed.map(|(_, e)| format!("couldn't be listed in full: {e}")));
+                    let failed = unlisted.get(rel);
+                    inv.add_marker(rel, "directory", 0, failed.map(|e| format!("couldn't be listed in full: {e}")));
                 }
                 WalkEntry::Link => inv.add_marker(rel, "link", 0, Some("symbolic link (not followed)".into())),
                 WalkEntry::File(f) => {
