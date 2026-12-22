@@ -372,9 +372,29 @@ fn join(lines: &[Line]) -> String {
     lines.iter().flat_map(|(t, eol)| [t.as_str(), eol]).collect()
 }
 
-/// Set `table.name` to `value` (a mapping). Returns the new text.
+/// The end of `block` counting the lines after it that a text block of its last entry may own: blank
+/// lines, and lines that start with `#` and are indented deeper than the entries are.
+fn end_with_text(lines: &[&str], block: &Block) -> usize {
+    let indent = child_indent(lines, block);
+    let owned = lines.iter().skip(block.end).take_while(|l| l.trim().is_empty() || (is_blank_or_comment(l) && indent_of(l) > indent));
+    block.end + owned.count()
+}
+
+/// Set `table.name` to `value` (a mapping). Returns the new text, which says the same as before but
+/// for that entry.
 pub fn set(text: &str, table: &str, name: &str, value: &Value) -> Result<String, String> {
-    parse(text)?;
+    let mut want = parse(text)?;
+    if let Some(top) = want.as_object_mut() {
+        let entries = top.entry(table).or_insert_with(|| Value::Object(Map::new()));
+        // An empty table reads as null, or as text when written `Null`; any other value that isn't a
+        // mapping is refused below.
+        if !entries.is_object() {
+            *entries = Value::Object(Map::new());
+        }
+        if let Some(entries) = entries.as_object_mut() {
+            entries.insert(name.to_string(), value.clone());
+        }
+    }
     // Lines are edited after the byte-order mark, which goes back in front as it was.
     let (bom, text) = split_bom(text);
     let (mut out, eol) = split(text);
@@ -395,6 +415,7 @@ pub fn set(text: &str, table: &str, name: &str, value: &Value) -> Result<String,
             let indent = child_indent(&lines, &block);
             let rendered = new_lines(render_entry(name, value, indent));
             let child = find_child(&lines, &block, table, name)?;
+            let text_end = end_with_text(&lines, &block);
             if block.end == block.header + 1
                 && let Some(h) = out.get_mut(block.header)
                 && let Some(rest) = key_line(&h.0, table).filter(|r| empty_inline(r))
@@ -408,14 +429,24 @@ pub fn set(text: &str, table: &str, name: &str, value: &Value) -> Result<String,
                     out.splice(s..e, rendered);
                 }
                 None => {
-                    let at = block.end.min(out.len());
-                    out.splice(at..at, rendered);
+                    // A line that starts with `#` is a comment, or text when the last entry ends in a
+                    // `|` block; only reading the result tells.
+                    let added = |at: usize| {
+                        let mut out = out.clone();
+                        out.splice(at..at, rendered.iter().cloned());
+                        out
+                    };
+                    let right_after = added(block.end.min(out.len()));
+                    let same = parse(&join(&right_after)).is_ok_and(|v| v == want);
+                    out = if same { right_after } else { added(text_end) };
                 }
             }
         }
     }
     let new = format!("{bom}{}", join(&out));
-    parse(&new).map_err(|e| format!("the edited file would not parse: {e}"))?;
+    if parse(&new).map_err(|e| format!("the edited file would not parse: {e}"))? != want {
+        return Err(format!("adding `{name}` would change another part of it; edit this file by hand"));
+    }
     Ok(new)
 }
 
