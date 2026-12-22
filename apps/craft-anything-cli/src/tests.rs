@@ -716,6 +716,17 @@ fn a_key_is_read_from_the_given_input() {
     assert_eq!(none.code, 2, "{}", none.err);
 }
 
+/// JSON is the default format, so a person at a terminal is asked in it: what they agree to is on
+/// standard error, and standard output is the result alone.
+#[test]
+fn setup_shows_the_changes_before_it_asks_in_json_too() {
+    let (_dir, cx) = sandbox();
+    let no = invoke_in(&with_input(&cx, "n\n"), &["setup", "--client", "claude_code"]);
+    assert_eq!(json(&no)["status"], "needs_confirmation");
+    let (shown, _) = no.err.split_once("Apply these").unwrap();
+    assert!(shown.contains("[create] Claude Code") && shown.contains("mcpServers"), "{}", no.err);
+}
+
 #[test]
 fn setup_applies_what_the_given_input_confirms() {
     let (dir, cx) = sandbox();

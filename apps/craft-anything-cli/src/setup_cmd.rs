@@ -47,29 +47,37 @@ fn confirm(io: &mut Io<'_>, context: &crate::Context, question: &str) -> bool {
     matches!(context.read_line().trim(), "y" | "Y" | "yes")
 }
 
-fn print_plan(io: &mut Io<'_>, plan: &craft_anything_setup::Plan) {
-    io.line(&format!("Register: {}", plan.command.join(" ")));
+/// The plan for a person to read, one line each.
+fn plan_lines(plan: &craft_anything_setup::Plan) -> Vec<String> {
+    let mut out = vec![format!("Register: {}", plan.command.join(" "))];
     for a in &plan.actions {
         let v = serde_json::to_value(a).unwrap_or(Value::Null);
-        io.line(&format!("[{}] {} — {}", v["action"].as_str().unwrap_or_default(), a.display, v["path"].as_str().unwrap_or_default()));
+        out.push(format!("[{}] {} — {}", v["action"].as_str().unwrap_or_default(), a.display, v["path"].as_str().unwrap_or_default()));
         if let Some(r) = v["reason"].as_str() {
-            io.line(&format!("    {r}"));
+            out.push(format!("    {r}"));
         }
         if let Some(r) = v["remediation"].as_str() {
-            io.line(&format!("    → {r}"));
+            out.push(format!("    → {r}"));
         }
         if matches!(a.action, ActionKind::Create | ActionKind::Update) {
             for l in v["preview"].as_str().unwrap_or_default().lines() {
-                io.line(&format!("    {l}"));
+                out.push(format!("    {l}"));
             }
         }
     }
     for s in &plan.skills {
         let v = serde_json::to_value(s).unwrap_or(Value::Null);
-        io.line(&format!("[skill] {}", v["dir"].as_str().unwrap_or_default()));
+        out.push(format!("[skill] {}", v["dir"].as_str().unwrap_or_default()));
     }
     for n in &plan.notes {
-        io.line(&format!("note: {n}"));
+        out.push(format!("note: {n}"));
+    }
+    out
+}
+
+fn print_plan(io: &mut Io<'_>, plan: &craft_anything_setup::Plan) {
+    for l in plan_lines(plan) {
+        io.line(&l);
     }
 }
 
@@ -105,6 +113,11 @@ pub fn setup(io: &mut Io<'_>, context: &crate::Context, a: &SetupArgs, f: Format
     let approved = a.yes || {
         if human(f) {
             print_plan(io, &plan);
+        } else if context.can_ask() {
+            // Standard output stays the result alone; the person still sees what they're asked about.
+            for l in plan_lines(&plan) {
+                errln!(io, "{l}");
+            }
         }
         confirm(io, context, &format!("Apply these {} changes?", plan.change_count()))
     };
