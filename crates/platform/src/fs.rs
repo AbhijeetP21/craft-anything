@@ -194,6 +194,21 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), ToolError> 
     write_impl(path, bytes, true)
 }
 
+/// Where to write a person's config file so that a link to it stays a link: the file `path` leads to
+/// when it is a symbolic link, else `path` itself. An atomic write replaces whatever is at the path
+/// it is given, which would put a file where the link was and leave the real file unchanged. A link
+/// that leads nowhere is an error. Not for project files, where following a planted link could write
+/// outside the project.
+pub fn resolve_link(path: &Path) -> Result<std::path::PathBuf, ToolError> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Ok(path.to_path_buf());
+    }
+    std::fs::canonicalize(path).map_err(|e| {
+        ToolError::new(ErrorCode::FileError, format!("{} is a link to a file that can't be reached: {e}", path.display()))
+            .with_remediation("Restore the file it links to, or remove the link, then try again.")
+    })
+}
+
 /// Restrict an existing, caller-selected private-data directory to its owner (0700 on Unix).
 /// This changes the supplied directory, including an existing custom config directory, not its
 /// ancestors. The caller must select a dedicated directory, not an unrelated shared folder.

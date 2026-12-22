@@ -1,6 +1,6 @@
 //! End-to-end setup tests on a temporary home with fixture configs that carry comments.
 
-use crate::plan::apply_with;
+use crate::plan::{apply_with, backup_path};
 use crate::*;
 use craft_anything_evidence::ToolError;
 use std::path::{Path, PathBuf};
@@ -265,4 +265,94 @@ fn repeated_client_ids_are_applied_once() {
     assert_eq!(report.results.len(), 2);
     assert!(report.results.iter().all(|r| r.outcome == Outcome::Configured));
     assert_eq!(apply(&crate::plan::plan(&fx.host, &request).unwrap()).status, "unchanged");
+}
+
+/// Make `link` a symbolic link to `target`. False when a Windows account may not create links
+/// (that needs Developer Mode or an admin); anywhere else a failure fails the test.
+fn linked(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(target, link);
+    #[cfg(windows)]
+    if made.is_err() {
+        eprintln!("skipped: this Windows account can't create symbolic links");
+        return false;
+    }
+    made.unwrap();
+    true
+}
+
+/// Move the Claude Code, Codex and Hermes fixtures to a folder of dotfiles and link to them from
+/// where the apps look: (link, real file, text) for each.
+fn dotfiles(fx: &Fx) -> Option<Vec<(PathBuf, PathBuf, &'static str)>> {
+    let dots = fx.host.home.join("dotfiles");
+    std::fs::create_dir_all(&dots).unwrap();
+    let mut files = Vec::new();
+    for (at, name, text) in
+        [(".claude.json", "claude.json", CLAUDE), (".codex/config.toml", "codex.toml", CODEX), (".hermes/config.yaml", "hermes.yaml", HERMES)]
+    {
+        let (link, real) = (fx.host.home.join(at), dots.join(name));
+        std::fs::rename(&link, &real).unwrap();
+        if !linked(&real, &link) {
+            return None;
+        }
+        files.push((link, real, text));
+    }
+    Some(files)
+}
+
+#[test]
+fn a_linked_config_stays_a_link_through_setup_and_uninstall() {
+    let fx = fixture();
+    let Some(files) = dotfiles(&fx) else { return };
+    let r = apply(&plan(&fx.host, &req(&fx, &["claude_code", "codex", "hermes"])).unwrap());
+    assert_eq!(r.status, "configured", "{r:?}");
+    for (link, real, text) in &files {
+        assert_eq!(&std::fs::read_link(link).unwrap(), real);
+        assert!(read(real).contains("craft-anything-cli"), "{real:?}");
+        assert_eq!(&read(backup_path(link)), text);
+    }
+    assert_eq!(uninstall(&fx.host).status, "removed");
+    for (link, real, _) in &files {
+        assert_eq!(&std::fs::read_link(link).unwrap(), real);
+        assert!(!read(real).contains("craft-anything-cli"), "{real:?}");
+    }
+}
+
+#[test]
+fn a_failed_setup_restores_the_file_a_link_leads_to() {
+    let fx = fixture();
+    let Some(files) = dotfiles(&fx) else { return };
+    let p = plan(&fx.host, &req(&fx, &["claude_code", "codex"])).unwrap();
+    let r = apply_with(&p, &|path, bytes| {
+        if path.ends_with("codex.toml") {
+            return Err(ToolError::invalid("disk full"));
+        }
+        craft_anything_platform::write_atomic_private(path, bytes)
+    });
+    assert_eq!(r.status, "failed", "{r:?}");
+    for (link, real, text) in &files {
+        assert_eq!(&std::fs::read_link(link).unwrap(), real);
+        assert_eq!(&read(real), text);
+    }
+}
+
+#[test]
+fn a_config_link_that_leads_nowhere_is_left_alone() {
+    let fx = fixture();
+    let (link, away) = (fx.host.home.join(".cursor/mcp.json"), fx.host.home.join("away/mcp.json"));
+    if !linked(&away, &link) {
+        return;
+    }
+    let p = plan(&fx.host, &req(&fx, &["cursor"])).unwrap();
+    assert!(p.blocked, "{p:?}");
+    assert!(p.actions[0].reason.as_deref().is_some_and(|r| r.contains("is a link to")), "{p:?}");
+    // The same when the link appears between the plan and the write.
+    std::fs::remove_file(&link).unwrap();
+    let p = plan(&fx.host, &req(&fx, &["cursor"])).unwrap();
+    assert!(linked(&away, &link));
+    assert_eq!(apply(&p).status, "failed");
+    assert_eq!(std::fs::read_link(&link).unwrap(), away);
+    assert_eq!(uninstall(&fx.host).status, "nothing_to_remove");
 }

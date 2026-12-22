@@ -185,6 +185,15 @@ pub fn inspect_client(c: &Client, command: &[String]) -> Action {
             return a;
         }
     };
+    // A link whose file isn't there reads as missing; creating it would replace the link.
+    if text.is_none()
+        && let Err(e) = craft_anything_platform::fs::resolve_link(&c.config)
+    {
+        a.action = ActionKind::Invalid;
+        a.reason = Some(e.message);
+        a.remediation = e.remediation;
+        return a;
+    }
     // A missing file is created; only an existing empty one is invalid where empty is (#238).
     let base = text.clone().unwrap_or_else(|| if c.empty_is_invalid { "{}".into() } else { String::new() });
     let existing = match config::read_entry(c, &base) {
@@ -317,6 +326,11 @@ fn real_write(p: &Path, b: &[u8]) -> Result<(), ToolError> {
     craft_anything_platform::write_atomic_private(p, b)
 }
 
+/// Put a config file's earlier text back, in the file a link leads to when it is one.
+fn restore(path: &Path, text: &str) -> Result<(), ToolError> {
+    craft_anything_platform::write_atomic(&craft_anything_platform::fs::resolve_link(path)?, text.as_bytes())
+}
+
 /// Apply a plan. Config files are written one by one with a first-time backup, an atomic write and
 /// a read-back check; if any step fails, every file changed by this call is put back.
 pub fn apply(plan: &Plan) -> ApplyReport {
@@ -363,7 +377,7 @@ pub(crate) fn apply_with(plan: &Plan, write: Writer<'_>) -> ApplyReport {
     if failed {
         for (idx, path, old) in done.iter().rev() {
             let r = match old {
-                Some(t) => craft_anything_platform::write_atomic(path, t.as_bytes()).map_err(|e| e.message),
+                Some(t) => restore(path, t).map_err(|e| e.message),
                 None => match std::fs::remove_file(path) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
                     _ => Ok(()),
@@ -424,10 +438,11 @@ fn write_one(a: &Action, c: &Client, new: &str, write: Writer<'_>) -> Result<(),
             false,
         ));
     }
+    let to = craft_anything_platform::fs::resolve_link(&a.path).map_err(|e| (e, false))?;
     if now.is_some() {
         craft_anything_platform::backup_once(&a.path, &backup_path(&a.path)).map_err(|e| (e, false))?;
     }
-    write(&a.path, new.as_bytes()).map_err(|e| (e, true))?;
+    write(&to, new.as_bytes()).map_err(|e| (e, true))?;
     verify(c, &a.path, &a.client_desired()).map_err(|e| (e, true))
 }
 
@@ -526,7 +541,8 @@ pub fn uninstall(host: &Host) -> UninstallReport {
     for (c, old, new) in targets {
         let backup = backup_path(&c.config);
         let r = craft_anything_platform::backup_once(&c.config, &backup)
-            .and_then(|_| craft_anything_platform::write_atomic_private(&c.config, new.as_bytes()))
+            .and_then(|_| craft_anything_platform::fs::resolve_link(&c.config))
+            .and_then(|to| craft_anything_platform::write_atomic_private(&to, new.as_bytes()))
             .and_then(|_| {
                 let t = std::fs::read_to_string(&c.config).map_err(|e| ToolError::io(c.config.display(), e))?;
                 match config::read_entry(c, &t) {
@@ -538,7 +554,7 @@ pub fn uninstall(host: &Host) -> UninstallReport {
             Ok(()) => (Outcome::Removed, None),
             Err(e) => {
                 partial = true;
-                let restored = craft_anything_platform::write_atomic(&c.config, old.as_bytes()).is_ok();
+                let restored = restore(&c.config, &old).is_ok();
                 (Outcome::Failed, Some(if restored { e.message } else { format!("{} Restore {} by hand.", e.message, backup.display()) }))
             }
         };

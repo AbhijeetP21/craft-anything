@@ -897,7 +897,7 @@ impl Settings {
             _ => self.clone(),
         };
         let text = toml::to_string_pretty(&written).map_err(|e| bad(e.to_string()))?;
-        craft_anything_platform::write_atomic_private(path, text.as_bytes())?;
+        craft_anything_platform::write_atomic_private(&craft_anything_platform::fs::resolve_link(path)?, text.as_bytes())?;
         self.saved = SavedView::of(self);
         Ok(())
     }
@@ -1886,6 +1886,12 @@ default = "Claude Code"
         std::fs::create_dir(dir.path().join("away")).unwrap();
         std::fs::write(&target, "language = \"fr\"\n").unwrap();
         let s = Settings::load_from(&path);
-        assert_eq!((s.language.as_str(), s.not_loaded), ("fr", None));
+        assert_eq!((s.language.as_str(), &s.not_loaded), ("fr", &None));
+        // A save goes to the file it leads to, and the link stays.
+        let mut s = s;
+        s.language = "ja".into();
+        s.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        assert_eq!(Settings::load_from(&target).language, "ja");
     }
 }
