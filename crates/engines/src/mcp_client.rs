@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 
 /// The protocol version we ask for; servers may answer with an older one they support.
 const PROTOCOL: &str = "2025-06-18";
+/// JSON-RPC's code for a method the other side doesn't have.
+const METHOD_NOT_FOUND: i32 = -32601;
+/// How long a remote server may take to accept our reply to a request of its own.
+const REPLY_WAIT: Duration = Duration::from_secs(30);
 /// Largest single message we accept from a server.
 const MAX_LINE: usize = 16 * 1024 * 1024;
 
@@ -195,6 +199,19 @@ fn answers(msg: &Value, id: u64) -> bool {
     msg.get("id").and_then(Value::as_u64) == Some(id) && (msg.get("result").is_some() || msg.get("error").is_some())
 }
 
+/// The reply to a request the server sends us, or `None` when `msg` isn't one. A server may ask
+/// whether we're still there (`ping`) at any time, and may wait for the reply before it goes on
+/// with our call. We declare no capabilities, so anything else (roots, sampling, elicitation) is
+/// refused by name rather than left unanswered.
+fn reply_to(msg: &Value) -> Option<Value> {
+    let method = msg.get("method")?.as_str()?;
+    let id = msg.get("id").filter(|id| id.is_string() || id.is_number())?;
+    Some(match method {
+        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+        _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": METHOD_NOT_FOUND, "message": format!("{method} isn't supported by this client")}}),
+    })
+}
+
 /// A local server over stdio.
 struct Stdio {
     name: String,
@@ -286,11 +303,13 @@ impl Transport for Stdio {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return Err(self.exited()),
             };
-            // Servers may log to stdout or send notifications; only our answer matters.
-            if let Ok(msg) = serde_json::from_str::<Value>(line.trim())
-                && answers(&msg, id)
-            {
+            // Servers may log to stdout or send notifications: those need nothing from us.
+            let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            if answers(&msg, id) {
                 return Ok(msg);
+            }
+            if let Some(reply) = reply_to(&msg) {
+                self.notify(&reply)?;
             }
         }
     }
@@ -485,8 +504,8 @@ impl Transport for Http {
     fn request(&mut self, msg: &Value, id: u64, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolError> {
         let resp = self.post(msg, deadline, cancelled)?;
         let event_stream = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream"));
-        let unreadable =
-            |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("The {} plugin's answer couldn't be read: {e}", self.name));
+        let name = self.name.clone();
+        let unreadable = |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("The {name} plugin's answer couldn't be read: {e}"));
         let late = || ToolError::new(ErrorCode::TimedOut, "no answer in time");
         let mut body = resp.into_body();
         if !event_stream {
@@ -511,10 +530,17 @@ impl Transport for Http {
                 data.push_str(d.strip_prefix(' ').unwrap_or(d));
                 data.push('\n');
             } else if line.is_empty() && !data.is_empty() {
-                if let Ok(m) = serde_json::from_str::<Value>(data.trim())
-                    && answers(&m, id)
-                {
-                    return Ok(m);
+                if let Ok(m) = serde_json::from_str::<Value>(data.trim()) {
+                    if answers(&m, id) {
+                        return Ok(m);
+                    }
+                    // Our reply goes back as a message of its own. One the server doesn't take is
+                    // only logged: the answer we're waiting for may still come on this stream.
+                    if let Some(reply) = reply_to(&m)
+                        && let Err(e) = self.post(&reply, deadline.min(Instant::now() + REPLY_WAIT), cancelled)
+                    {
+                        log::warn!("The {} plugin didn't take the reply to its request: {}", name, e.message);
+                    }
                 }
                 data.clear();
             }
@@ -830,6 +856,71 @@ mod tests {
                 .err()
                 .unwrap();
         assert!(err.message.contains("https://"));
+    }
+
+    /// The requests a server sends while it handles our call, and the replies it should get.
+    fn server_requests() -> [(Value, Value); 2] {
+        [
+            (json!({"jsonrpc": "2.0", "id": "p-1", "method": "ping"}), json!({"jsonrpc": "2.0", "id": "p-1", "result": {}})),
+            (
+                json!({"jsonrpc": "2.0", "id": 7, "method": "roots/list"}),
+                json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32601, "message": "roots/list isn't supported by this client"}}),
+            ),
+        ]
+    }
+
+    /// A local server that asks us something and answers the call only once it has our replies.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_servers_own_requests_are_answered_during_a_call() {
+        let asks: String = server_requests()
+            .iter()
+            .map(|(ask, _)| format!("echo '{}'; read -r reply; echo \"$reply\" >&2; ", ask.to_string().replace('\'', "'\\''")))
+            .collect();
+        let script = format!(
+            r#"read -r init; echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'; read -r ready; read -r call; {asks} echo '{{"jsonrpc":"2.0","id":2,"result":{{"content":[{{"type":"text","text":"done"}}]}}}}'; cat >/dev/null"#
+        );
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script], env: BTreeMap::new(), cwd: None };
+        let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
+        let r = c.call_tool("wait", json!({}), Duration::from_secs(10), &|| false).unwrap();
+        assert_eq!(content_text(&r), "done");
+        let printed = c.transport.stop_for_output().unwrap();
+        for (_, reply) in server_requests() {
+            assert!(printed.lines().any(|l| serde_json::from_str::<Value>(l).is_ok_and(|l| l == reply)), "{reply} isn't in:\n{printed}");
+        }
+    }
+
+    /// A remote server that asks us something on the event stream of a call, and ends that stream
+    /// with the answer only once our replies have come back as messages of their own.
+    #[test]
+    fn a_remote_servers_own_requests_are_answered_during_a_call() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let accept = || {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let request = drain_http_request(&mut s);
+                let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                (s, body)
+            };
+            let (mut call, _) = accept();
+            call.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            let mut replies = Vec::new();
+            for (ask, _) in server_requests() {
+                call.write_all(format!("data: {ask}\n\n").as_bytes()).unwrap();
+                let (mut s, body) = accept();
+                s.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                replies.push(body);
+            }
+            let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "done"}]}});
+            call.write_all(format!("data: {answer}\n\n").as_bytes()).unwrap();
+            replies
+        });
+        let mut c = McpClient { name: "remote".into(), transport: Box::new(http_to(&url)), next_id: 1 };
+        let r = c.call_tool("wait", json!({}), Duration::from_secs(5), &|| false).unwrap();
+        assert_eq!(content_text(&r), "done");
+        assert_eq!(server.join().unwrap(), server_requests().map(|(_, reply)| reply));
     }
 
     /// Malformed or ambiguous authorities must not slip past `url_allowed`, while uppercase
