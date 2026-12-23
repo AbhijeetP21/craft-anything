@@ -3466,9 +3466,17 @@ Owner: open · Status: in progress
 - [x] The walk's limits were chosen, not measured (4,000,000 entries at most, 256 path bytes an
       entry). Measured on Linux 6.18, ext4 on a 4-core cloud disk, with a tree of 4,009,500 empty
       files whose paths average 47 bytes: a walk to the ceiling takes 60 s with cold caches and
-      25 s with warm ones, and the process peaks at 0.9 GB. `core_archive_show` lists 200,000 files
-      in 1.4 s and 0.2 GB, and stops at 1,000,000 entries after 8 s and 1 GB (#3132). Not measured
-      on Windows, macOS or a network drive
+      25 s with warm ones, is cut short there, and the process peaks at 0.9 GB. `core_archive_show`
+      lists a tree of 200,105 entries whole in 2.5 s cold, 1.4 s warm and 0.2 GB, and one of
+      1,900,998 is cut short at its limit of 1,000,000 after 13 s cold, 8 s warm and 1 GB (#3132).
+      Not measured on Windows, macOS or a network drive.
+      To repeat it: make a tree of empty files named `source-file-000.txt` to `source-file-098.txt`,
+      99 to a folder, in folders `area-000/module-00/part-00` (20 parts to a module, 20 modules to
+      an area). With a release build, run `craft-anything-cli --deep core-archive-show --path <tree>
+      --max-entries 1000000 --limit 1`, once after `sync; echo 3 > /proc/sys/vm/drop_caches` (cold),
+      then three times more (warm, the median), and read the process's maximum resident size, as
+      `/usr/bin/time -v` prints it. The tool stops at 1,000,000 entries, so the walk to the ceiling
+      was timed by calling `walk_dir` from a temporary test
 - [x] An inventory looked through every folder it couldn't list once for each folder, so 40,000 of
       them took 5 s (0.15 s now) (#3132)
 - [x] That walk still read a folder to its end to pick its first names in order (100,000 entries
