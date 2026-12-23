@@ -1406,8 +1406,12 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let (resume, resumed) = channel::<()>();
+        // The call is cancelled a moment after the server has its connection, however slow that was.
+        let connected = std::sync::Arc::new(std::sync::OnceLock::new());
+        let at = connected.clone();
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
+            at.set(Instant::now()).unwrap();
             // Nothing is read until the call has been cancelled, so most of the body is still unsent.
             let _ = resumed.recv_timeout(Duration::from_secs(20));
             let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
@@ -1418,8 +1422,7 @@ mod tests {
         });
         let size = 64 * 1024 * 1024;
         let mut client = McpClient { name: "local".into(), transport: Box::new(http_to(&url)), next_id: 1 };
-        let started = Instant::now();
-        let cancelled = || started.elapsed() > Duration::from_secs(1);
+        let cancelled = || connected.get().is_some_and(|at: &Instant| at.elapsed() > Duration::from_millis(500));
         let err = client.call_tool("echo", json!({"text": "a".repeat(size)}), Duration::from_secs(30), &cancelled).err().unwrap();
         resume.send(()).unwrap();
         let (got, noticed) = server.join().unwrap();
