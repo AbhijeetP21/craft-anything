@@ -598,7 +598,14 @@ impl Unsent {
 impl std::io::Read for Unsent {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            Some(body) => body.read(buf),
+            Some(body) => {
+                // Each piece is asked for once the one before it is written. A body that takes
+                // several keeps its last byte for a piece of its own, so while the server is slow to
+                // take the rest, the body isn't all handed over and can still be withdrawn.
+                let left = body.get_ref().len().saturating_sub(usize::try_from(body.position()).unwrap_or(usize::MAX));
+                let most = if body.position() > 0 && left > 1 { buf.len().min(left - 1) } else { buf.len() };
+                body.read(&mut buf[..most])
+            }
             None => Err(std::io::Error::other("the call was cancelled")),
         }
     }
@@ -1419,6 +1426,23 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Cancelled, "{err:?}");
         assert!(got < size, "the whole request arrived after it was cancelled");
         assert!(!noticed, "a notice named a request the server never got");
+    }
+
+    /// The end of a body that takes several writes is handed over only once the rest is written.
+    #[test]
+    fn a_body_is_withdrawn_until_its_last_byte() {
+        use std::io::Read;
+        let mut body = Unsent::new("0123456789");
+        let mut buf = [0u8; 8];
+        assert_eq!(body.read(&mut buf).unwrap(), 8);
+        assert_eq!(body.read(&mut buf).unwrap(), 1);
+        assert!(body.clone().withdraw(), "the last byte was still to be sent");
+        assert!(body.read(&mut buf).is_err());
+        let mut whole = Unsent::new("0123456789");
+        let mut text = String::new();
+        whole.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "0123456789");
+        assert!(!whole.withdraw(), "all of it was sent");
     }
 
     /// Configured headers that say how the body is framed would contradict the ones we send.
