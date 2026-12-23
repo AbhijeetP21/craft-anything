@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::ChildStdin;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 /// The protocol version we ask for; servers may answer with an older one they support.
@@ -308,8 +308,11 @@ impl Transport for Stdio {
             if answers(&msg, id) {
                 return Ok(msg);
             }
-            if let Some(reply) = reply_to(&msg) {
-                self.notify(&reply)?;
+            // A server that has exited can't take our reply, but may have answered the call first.
+            if let Some(reply) = reply_to(&msg)
+                && let Err(e) = self.notify(&reply)
+            {
+                log::warn!("The {} plugin didn't take the reply to its request: {}", self.name, e.message);
             }
         }
     }
@@ -324,6 +327,7 @@ impl Drop for Stdio {
 
 /// A remote server over Streamable HTTP: each message is POSTed; a request's answer comes back as
 /// JSON or as server-sent events. The session id the server gives is sent back with each request.
+#[derive(Clone)]
 struct Http {
     name: String,
     url: String,
@@ -381,6 +385,28 @@ impl Http {
             builder = builder.proxy(None).tls_config(tls.clone());
         }
         builder
+    }
+
+    /// A thread that posts our replies to the server's own requests, each as a message of its own
+    /// and until `deadline` at most. The call goes on reading its answer meanwhile, so a server
+    /// slow to take a reply can't use up the call's time or hold up its cancellation. A reply that
+    /// isn't taken is only logged, and what the server answers to one doesn't change the session.
+    fn replier(&self, deadline: Instant) -> Result<Sender<Value>, ToolError> {
+        let (tx, replies) = channel::<Value>();
+        let mut http = self.clone();
+        let session = self.session.clone();
+        std::thread::Builder::new()
+            .name("mcp-replies".into())
+            .spawn(move || {
+                for reply in replies {
+                    http.session.clone_from(&session);
+                    if let Err(e) = http.post(&reply, deadline.min(Instant::now() + REPLY_WAIT), &|| false) {
+                        log::warn!("The {} plugin didn't take the reply to its request: {}", http.name, e.message);
+                    }
+                }
+            })
+            .map_err(|e| ToolError::internal(format!("couldn't start a thread for replies to a plugin: {e}")))?;
+        Ok(tx)
     }
 
     /// POSTs `msg`, giving up at `deadline` across every redirect hop and before resending once
@@ -504,8 +530,8 @@ impl Transport for Http {
     fn request(&mut self, msg: &Value, id: u64, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolError> {
         let resp = self.post(msg, deadline, cancelled)?;
         let event_stream = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream"));
-        let name = self.name.clone();
-        let unreadable = |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("The {name} plugin's answer couldn't be read: {e}"));
+        let unreadable =
+            |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("The {} plugin's answer couldn't be read: {e}", self.name));
         let late = || ToolError::new(ErrorCode::TimedOut, "no answer in time");
         let mut body = resp.into_body();
         if !event_stream {
@@ -521,6 +547,7 @@ impl Transport for Http {
         // Server-sent events: `data:` lines make up each event; the one answering us ends it.
         let reader = std::io::BufReader::new(body.with_config().limit(MAX_LINE as u64).reader());
         let mut data = String::new();
+        let mut replies = None;
         for line in reader.lines() {
             if cancelled() {
                 return Err(ToolError::cancelled());
@@ -534,12 +561,11 @@ impl Transport for Http {
                     if answers(&m, id) {
                         return Ok(m);
                     }
-                    // Our reply goes back as a message of its own. One the server doesn't take is
-                    // only logged: the answer we're waiting for may still come on this stream.
-                    if let Some(reply) = reply_to(&m)
-                        && let Err(e) = self.post(&reply, deadline.min(Instant::now() + REPLY_WAIT), cancelled)
-                    {
-                        log::warn!("The {} plugin didn't take the reply to its request: {}", name, e.message);
+                    if let Some(reply) = reply_to(&m) {
+                        if replies.is_none() {
+                            replies = Some(self.replier(deadline)?);
+                        }
+                        let _ = replies.as_ref().map(|r| r.send(reply));
                     }
                 }
                 data.clear();
@@ -921,6 +947,47 @@ mod tests {
         let r = c.call_tool("wait", json!({}), Duration::from_secs(5), &|| false).unwrap();
         assert_eq!(content_text(&r), "done");
         assert_eq!(server.join().unwrap(), server_requests().map(|(_, reply)| reply));
+    }
+
+    /// A local server that asks us something, answers the call and exits before it can take our
+    /// reply has still answered the call.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_kept_when_the_server_exits_before_our_reply() {
+        let script = r#"read -r init; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r ready; read -r call; exec 0</dev/null; echo '{"jsonrpc":"2.0","id":"p-1","method":"ping"}'; sleep 1; echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"done"}]}}'"#;
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script.into()], env: BTreeMap::new(), cwd: None };
+        let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
+        let r = c.call_tool("wait", json!({}), Duration::from_secs(10), &|| false).unwrap();
+        assert_eq!(content_text(&r), "done");
+    }
+
+    /// A remote server that is slow to take our reply, and answers it with an error and another
+    /// session id, neither holds up the call's answer nor changes the session.
+    #[test]
+    fn a_reply_the_server_does_not_take_leaves_the_call_and_session_alone() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let (answered, answer_read) = channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut call, _) = listener.accept().unwrap();
+            drain_http_request(&mut call);
+            call.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: s-1\r\nConnection: close\r\n\r\n").unwrap();
+            call.write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":\"p-1\",\"method\":\"ping\"}\n\n").unwrap();
+            let (mut reply, _) = listener.accept().unwrap();
+            let request = drain_http_request(&mut reply);
+            call.write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}\n\n").unwrap();
+            // The reply is refused only once the call has its answer.
+            let in_time = answer_read.recv_timeout(Duration::from_secs(3)).is_ok();
+            let _ = reply.write_all(b"HTTP/1.1 400 Bad Request\r\nMcp-Session-Id: s-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            (request.to_ascii_lowercase().contains("mcp-session-id: s-1"), in_time)
+        });
+        let mut http = http_to(&url);
+        let msg = json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {}});
+        let answer = http.request(&msg, 5, soon(Duration::from_secs(10)), &|| false).unwrap();
+        let _ = answered.send(());
+        assert_eq!(answer["id"], 5);
+        assert_eq!(server.join().unwrap(), (true, true), "the reply carries the session, and the answer doesn't wait for it");
+        assert_eq!(http.session.as_deref(), Some("s-1"));
     }
 
     /// Malformed or ambiguous authorities must not slip past `url_allowed`, while uppercase
