@@ -1264,18 +1264,41 @@ mod tests {
         }
     }
 
-    /// The colour of the last opaque edge painted around `at`, or around the box it sits in.
+    /// The colour of the edge that belongs to the control at `at`: the smallest opaque one around it,
+    /// so not the frame of something the control sits in, whichever was painted last. Of edges on the
+    /// same box, such as a field's own and its focus ring, the last covers the others.
     fn painted_edge(shapes: &[egui::epaint::ClippedShape], at: egui::Rect) -> Option<Color32> {
-        fn edges(shape: &egui::Shape, at: egui::Rect, out: &mut Vec<Color32>) {
+        fn edges(shape: &egui::Shape, at: egui::Rect, out: &mut Vec<(f32, Color32)>) {
             match shape {
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| edges(s, at, out)),
-                egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color.is_opaque() && r.rect.expand(1.0).contains_rect(at) => out.push(r.stroke.color),
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color.is_opaque() && r.rect.expand(1.0).contains_rect(at) => {
+                    out.push((r.rect.width() + r.rect.height(), r.stroke.color))
+                }
                 _ => {}
             }
         }
         let mut out = Vec::new();
         shapes.iter().for_each(|s| edges(&s.shape, at, &mut out));
-        out.last().copied()
+        let smallest = out.iter().map(|(size, _)| *size).fold(f32::INFINITY, f32::min);
+        // A stroke drawn inside a box and one drawn on its line are a point apart on each side.
+        out.iter().rev().find(|(size, _)| *size <= smallest + 4.0).map(|(_, color)| *color)
+    }
+
+    /// A frame around a control is not taken for the control's own edge, painted before or after it.
+    #[test]
+    fn a_controls_edge_is_its_own_not_the_frame_around_it() {
+        use egui::{Rect, Shape, StrokeKind, pos2};
+        let at = Rect::from_min_max(pos2(20.0, 20.0), pos2(80.0, 40.0));
+        let edge = |by: f32, color| egui::epaint::ClippedShape {
+            clip_rect: Rect::EVERYTHING,
+            shape: Shape::Vec(vec![Shape::rect_stroke(at.expand(by), 0.0, Stroke::new(1.0, color), StrokeKind::Inside)]),
+            transform_after_tessellation: Default::default(),
+        };
+        let (frame, own, ring) = (edge(10.0, Color32::RED), edge(0.0, Color32::GREEN), edge(0.0, Color32::BLUE));
+        assert_eq!(painted_edge(&[frame.clone(), own.clone()], at), Some(Color32::GREEN));
+        assert_eq!(painted_edge(&[own.clone(), frame.clone()], at), Some(Color32::GREEN));
+        assert_eq!(painted_edge(&[own, ring, frame], at), Some(Color32::BLUE), "the focus ring covers the edge");
+        assert_eq!(painted_edge(&[edge(-5.0, Color32::GREEN)], at), None, "a mark inside the control is not its edge");
     }
 
     /// #2488: the right press moves the cursor, so the menu keeps the selection made before it;
