@@ -54,7 +54,9 @@ in `theme::apply` to match: `Medium` in Simple mode, `Small` in Advanced.
 - A control's edge takes the app colour while it is pressed, open or typed in. Text fields,
   dropdowns and the prompt box are edged in `field_border`, the 3:1 colour (WCAG 1.4.11), at rest
   and under the pointer: the edge is what shows where to type or choose. A button is told apart by
-  its label, so its edge is `card_border` at rest and `field_border` under the pointer.
+  its label, so its edge is `card_border` at rest and `field_border` under the pointer. A choice
+  drawn with egui's `Button::selectable` has no edge at rest until it is the selected one, whose
+  edge is `field_border`.
 - Keyboard focus is a hairline in `accent_ink` on the control's edge and a soft 3 px halo
   outside it (`focus_ring`). A text field gets the same, faded in and out
   (`text_focus_ring`, drawn once a frame for whichever field has focus).

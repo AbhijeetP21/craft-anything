@@ -562,7 +562,8 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind) {
     w.noninteractive.bg_stroke = Stroke::new(1.0, t.separator);
     w.noninteractive.fg_stroke = Stroke::new(1.0, t.text_dim);
     w.noninteractive.corner_radius = t.r_sm();
-    // egui's own controls here are fields, dropdowns and checkboxes: field-coloured boxes whose
+    // egui's own controls here are fields, dropdowns and checkboxes (and the selected one of a row
+    // of `Button::selectable`; the others have no edge at rest): field-coloured boxes whose
     // edge is what shows where they are, so it keeps 3:1 in every state (WCAG 1.4.11). The fill
     // changes under the pointer, and the edge takes the app colour, in the shade that is read on
     // a surface, while it's pressed, open or has the keyboard focus.
