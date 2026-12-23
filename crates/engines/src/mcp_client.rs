@@ -308,6 +308,7 @@ impl Drop for Stdio {
 
 /// A remote server over Streamable HTTP: each message is POSTed; a request's answer comes back as
 /// JSON or as server-sent events. The session id the server gives is sent back with each request.
+#[derive(Clone)]
 struct Http {
     name: String,
     url: String,
@@ -382,6 +383,8 @@ impl Http {
         let mut hops = 0;
         let resp = loop {
             if hops > 0 && cancelled() {
+                // The server only sent us elsewhere, and nothing was sent there.
+                self.withdrawn = true;
                 return Err(ToolError::cancelled());
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -403,7 +406,9 @@ impl Http {
                 if let Some(s) = &self.session {
                     req = req.header("Mcp-Session-Id", s);
                 }
-                for (k, v) in &self.headers {
+                // The body's length is ours to state.
+                let framing = |k: &str| k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding");
+                for (k, v) in self.headers.iter().filter(|(k, _)| !framing(k)) {
                     req = req.header(k, v);
                 }
             }
@@ -491,9 +496,17 @@ impl Transport for Http {
         if method == Some("notifications/cancelled") && std::mem::take(&mut self.withdrawn) {
             return Ok(());
         }
-        // A cancellation is best effort and the caller waits for it, so it gets a short budget.
-        let budget = if method == Some("notifications/cancelled") { Duration::from_secs(2) } else { Duration::from_secs(30) };
-        self.post(msg, Instant::now() + budget, &|| false)?;
+        // A cancellation is best effort: a server that doesn't take it at once doesn't keep the
+        // caller waiting.
+        if method == Some("notifications/cancelled") {
+            let (mut http, msg) = (self.clone(), msg.clone());
+            let (tx, taken) = channel();
+            on_own_thread(move || {
+                let _ = tx.send(http.post(&msg, Instant::now() + Duration::from_secs(30), &|| false).map(drop));
+            })?;
+            return taken.recv_timeout(CANCEL_POLL).unwrap_or(Ok(()));
+        }
+        self.post(msg, Instant::now() + Duration::from_secs(30), &|| false)?;
         if method == Some("notifications/initialized") {
             self.initialized = true;
         }
@@ -523,8 +536,8 @@ impl Transport for Http {
             return found.ok_or_else(|| unreadable(&"it didn't answer the request"));
         }
         // Server-sent events: `data:` lines make up each event; the one answering us ends it.
-        // Each line is read only once it is asked for, so when this call returns, the thread is
-        // waiting for `wanted` rather than for the server, and ends and closes the connection.
+        // Each line is read only once it is asked for, so once this call has its answer, the thread
+        // is waiting for `wanted` rather than for the server, and ends and closes the connection.
         let (want, wanted) = channel::<()>();
         let (tx, lines) = channel();
         on_own_thread(move || {
@@ -1292,7 +1305,7 @@ mod tests {
         drop(stop);
         let bodies = server.join().unwrap();
         assert_eq!(err.code, ErrorCode::Cancelled, "{err:?}");
-        assert!(took < Duration::from_secs(5), "took {took:?}");
+        assert!(took < Duration::from_secs(2), "took {took:?}");
         assert_eq!(bodies.len(), 2, "{bodies:?}");
         assert_eq!((bodies[0]["method"].as_str(), bodies[0]["id"].as_u64()), (Some("tools/call"), Some(1)), "{bodies:?}");
         assert_eq!(bodies[1]["method"].as_str(), Some("notifications/cancelled"), "{bodies:?}");
@@ -1406,6 +1419,29 @@ mod tests {
         assert_eq!(err.code, ErrorCode::Cancelled, "{err:?}");
         assert!(got < size, "the whole request arrived after it was cancelled");
         assert!(!noticed, "a notice named a request the server never got");
+    }
+
+    /// Configured headers that say how the body is framed would contradict the ones we send.
+    #[test]
+    fn configured_framing_headers_are_left_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let request = drain_http_request(&mut s).to_ascii_lowercase();
+            let _ = s.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            request
+        });
+        let mut http = http_to(&url);
+        for (k, v) in [("Content-Length", "3"), ("Transfer-Encoding", "chunked"), ("X-Key", "k")] {
+            http.headers.insert(k.into(), v.into());
+        }
+        let msg = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        http.notify(&msg).unwrap();
+        let request = server.join().unwrap();
+        assert!(request.contains("x-key: k") && request.contains(&format!("content-length: {}\r\n", msg.to_string().len())), "{request}");
+        assert!(!request.contains("transfer-encoding") && request.matches("content-length").count() == 1, "{request}");
     }
 
     /// Cancelling while the first server is answering stops the message from being sent again.
