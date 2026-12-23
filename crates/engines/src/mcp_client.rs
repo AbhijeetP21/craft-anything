@@ -200,12 +200,6 @@ fn answers(msg: &Value, id: u64) -> bool {
     msg.get("id").and_then(Value::as_u64) == Some(id) && (msg.get("result").is_some() || msg.get("error").is_some())
 }
 
-/// How long a server may take to accept the notification `msg`. A cancellation is best effort and
-/// the caller waits for it, so it gets a short budget.
-fn notice_budget(msg: &Value) -> Duration {
-    Duration::from_secs(if msg["method"] == "notifications/cancelled" { 2 } else { 30 })
-}
-
 /// The reply to a request the server sends us, or `None` when `msg` isn't one. A server may ask
 /// whether we're still there (`ping`) at any time, and may wait for the reply before it goes on
 /// with our call. We declare no capabilities, so anything else (roots, sampling, elicitation) is
@@ -277,7 +271,8 @@ impl Stdio {
             {
                 next = Some(line);
             }
-            let sent = match written.recv_timeout(Duration::from_millis(if next.is_some() { 20 } else { 200 })) {
+            let poll = Duration::from_millis(if next.is_some() { 20 } else { 200 });
+            let sent = match written.recv_timeout(poll.min(deadline.saturating_duration_since(Instant::now()))) {
                 Ok(sent) => sent,
                 Err(RecvTimeoutError::Disconnected) => Err(std::io::ErrorKind::BrokenPipe.into()),
                 Err(RecvTimeoutError::Timeout) if cancelled() => return Err(ToolError::cancelled()),
@@ -323,11 +318,14 @@ impl Transport for Stdio {
     }
 
     fn notify(&mut self, msg: &Value) -> Result<(), ToolError> {
-        self.send(msg, Instant::now() + notice_budget(msg), &|| false)
+        // A cancellation is best effort: it stays queued for a server that doesn't take it at once.
+        let budget = if msg["method"] == "notifications/cancelled" { Duration::from_millis(200) } else { Duration::from_secs(30) };
+        self.send(msg, Instant::now() + budget, &|| false)
     }
 
     fn request(&mut self, msg: &Value, id: u64, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolError> {
         self.send(msg, deadline, cancelled)?;
+        let mut warned = false;
         loop {
             if cancelled() {
                 return Err(ToolError::cancelled());
@@ -351,6 +349,7 @@ impl Transport for Stdio {
             // have answered the call.
             if let Some(reply) = reply_to(&msg)
                 && self.input.try_send((format!("{reply}\n"), None)).is_err()
+                && !std::mem::replace(&mut warned, true)
             {
                 log::warn!("The {} plugin isn't taking the replies to its requests.", self.name);
             }
@@ -557,7 +556,9 @@ impl Http {
 impl Transport for Http {
     fn notify(&mut self, msg: &Value) -> Result<(), ToolError> {
         let method = msg.get("method").and_then(Value::as_str);
-        self.post(msg, Instant::now() + notice_budget(msg), &|| false)?;
+        // A cancellation is best effort and the caller waits for it, so it gets a short budget.
+        let budget = if method == Some("notifications/cancelled") { Duration::from_secs(2) } else { Duration::from_secs(30) };
+        self.post(msg, Instant::now() + budget, &|| false)?;
         if method == Some("notifications/initialized") {
             self.initialized = true;
         }
@@ -571,6 +572,7 @@ impl Transport for Http {
             |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("The {} plugin's answer couldn't be read: {e}", self.name));
         // Started at the first request the server makes of us.
         let mut replies = None;
+        let mut warned = false;
         let late = || ToolError::new(ErrorCode::TimedOut, "no answer in time");
         let mut body = resp.into_body();
         if !event_stream {
@@ -604,7 +606,7 @@ impl Transport for Http {
                         if replies.is_none() {
                             replies = self.replier(deadline).inspect_err(|e| log::warn!("couldn't start a thread for replies to a plugin: {e}")).ok();
                         }
-                        if replies.as_ref().is_some_and(|r| r.try_send(reply).is_err()) {
+                        if replies.as_ref().is_some_and(|r| r.try_send(reply).is_err()) && !std::mem::replace(&mut warned, true) {
                             log::warn!("The {} plugin isn't taking the replies to its requests.", self.name);
                         }
                     }
@@ -1026,7 +1028,7 @@ mod tests {
             let cancelled = || cancel && started.elapsed() > Duration::from_millis(300);
             let err = c.call_tool("wait", json!({"text": "a".repeat(1024 * 1024)}), Duration::from_secs(1), &cancelled).err().unwrap();
             assert_eq!(err.code, code, "{err:?}");
-            assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+            assert!(started.elapsed() < Duration::from_secs(if cancel { 2 } else { 5 }), "took {:?}", started.elapsed());
         }
     }
 
