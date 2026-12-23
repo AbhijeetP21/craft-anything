@@ -6,12 +6,13 @@
 
 use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::process::{Process, RunningProcess, StdinMode};
+use craft_anything_platform::sync::Mutex;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The protocol version we ask for; servers may answer with an older one they support.
@@ -216,13 +217,34 @@ fn reply_to(msg: &Value) -> Option<Value> {
     })
 }
 
+/// A line for a local server's input.
+struct ToWrite {
+    /// Taken by the thread that writes it, or by a call that ends before that and withdraws it.
+    line: Arc<Mutex<Option<String>>>,
+    /// Who wants to know how the write went.
+    done: Option<Sender<std::io::Result<()>>>,
+}
+
+impl ToWrite {
+    fn new(msg: &Value, done: Option<Sender<std::io::Result<()>>>) -> ToWrite {
+        ToWrite { line: Arc::new(Mutex::new(Some(format!("{msg}\n")))), done }
+    }
+}
+
+/// The line, for the one who takes it first.
+fn take(line: &Mutex<Option<String>>) -> Option<String> {
+    line.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 /// A local server over stdio.
 struct Stdio {
     name: String,
     process: RunningProcess,
     /// To the thread that writes to the server's input, since a server that doesn't read blocks a
-    /// write: each line, and who wants to know how it went.
-    input: SyncSender<(String, Option<Sender<std::io::Result<()>>>)>,
+    /// write.
+    input: SyncSender<ToWrite>,
+    /// The last request was cancelled before any of it was written.
+    withdrawn: bool,
     lines: Receiver<String>,
 }
 
@@ -248,11 +270,12 @@ impl Stdio {
         }
         let mut process = p.spawn()?;
         let mut stdin = process.take_stdin().ok_or_else(|| ToolError::internal(format!("the {name} plugin has no input pipe")))?;
-        let (input, to_write) = sync_channel::<(String, Option<Sender<std::io::Result<()>>>)>(REPLY_QUEUE);
+        let (input, to_write) = sync_channel::<ToWrite>(REPLY_QUEUE);
         std::thread::Builder::new()
             .name("mcp-stdin".into())
             .spawn(move || {
-                for (line, done) in to_write {
+                for ToWrite { line, done } in to_write {
+                    let Some(line) = take(&line) else { continue };
                     let written = stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush());
                     if let Some(done) = done {
                         let _ = done.send(written);
@@ -260,14 +283,29 @@ impl Stdio {
                 }
             })
             .map_err(|e| ToolError::internal(format!("couldn't start a thread to write to the {name} plugin: {e}")))?;
-        Ok(Stdio { name: name.to_string(), process, input, lines })
+        Ok(Stdio { name: name.to_string(), process, input, withdrawn: false, lines })
     }
 
     /// Write `msg` to the server, waiting for it to be taken until `deadline`, a cancellation or
-    /// the server's end.
+    /// the server's end. A message none of which was written by then is withdrawn, so a server that
+    /// starts reading again doesn't act on it.
     fn send(&mut self, msg: &Value, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<(), ToolError> {
         let (done, written) = channel();
-        let mut next = Some((format!("{msg}\n"), Some(done)));
+        let to_write = ToWrite::new(msg, Some(done));
+        let line = to_write.line.clone();
+        let sent = self.wait_until_written(to_write, &written, deadline, cancelled);
+        self.withdrawn = sent.is_err() && take(&line).is_some();
+        sent
+    }
+
+    fn wait_until_written(
+        &mut self,
+        to_write: ToWrite,
+        written: &Receiver<std::io::Result<()>>,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), ToolError> {
+        let mut next = Some(to_write);
         loop {
             if let Some(line) = next.take()
                 && let Err(TrySendError::Full(line)) = self.input.try_send(line)
@@ -321,9 +359,14 @@ impl Transport for Stdio {
     }
 
     fn notify(&mut self, msg: &Value) -> Result<(), ToolError> {
-        // A cancellation is best effort: it stays queued for a server that doesn't take it at once.
-        let budget = if msg["method"] == "notifications/cancelled" { Duration::from_millis(200) } else { Duration::from_secs(30) };
-        self.send(msg, Instant::now() + budget, &|| false)
+        if msg["method"] == "notifications/cancelled" {
+            // Best effort, so not waited for. A withdrawn request needs none.
+            if !std::mem::take(&mut self.withdrawn) {
+                let _ = self.input.try_send(ToWrite::new(msg, None));
+            }
+            return Ok(());
+        }
+        self.send(msg, Instant::now() + Duration::from_secs(30), &|| false)
     }
 
     fn request(&mut self, msg: &Value, id: u64, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolError> {
@@ -351,7 +394,7 @@ impl Transport for Stdio {
             // Not waited for: a server that has exited or doesn't read can't take our reply, but may
             // have answered the call.
             if let Some(reply) = reply_to(&msg)
-                && self.input.try_send((format!("{reply}\n"), None)).is_err()
+                && self.input.try_send(ToWrite::new(&reply, None)).is_err()
                 && !std::mem::replace(&mut warned, true)
             {
                 log::warn!("The {} plugin isn't taking the replies to its requests.", self.name);
@@ -376,6 +419,8 @@ struct Http {
     https: bool,
     headers: BTreeMap<String, String>,
     session: Option<String>,
+    /// Shared with the copy that posts each reply, to count them.
+    posting: Arc<()>,
     initialized: bool,
     #[cfg(test)]
     tls: Option<ureq::tls::TlsConfig>,
@@ -399,6 +444,7 @@ impl Http {
             https,
             headers: u.headers.clone(),
             session: None,
+            posting: Arc::new(()),
             initialized: false,
             #[cfg(test)]
             tls: None,
@@ -430,20 +476,21 @@ impl Http {
     }
 
     /// Posts our reply to one of the server's own requests, as a message of its own, on a thread
-    /// that holds a clone of `posting`. The call goes on reading its answer meanwhile, so a server
+    /// of its own. The call goes on reading its answer meanwhile, so a server
     /// slow to take a reply can't use up the call's time, hold up its cancellation or delay the
     /// other replies. A reply that isn't taken is only logged, and what the server answers to one
-    /// doesn't change the session. False when too many are still being posted.
-    fn post_reply(&self, reply: Value, deadline: Instant, posting: &Arc<()>) -> bool {
-        if Arc::strong_count(posting) > REPLIES_AT_ONCE {
+    /// doesn't change the session. False when too many are still being posted, also from
+    /// earlier calls.
+    fn post_reply(&self, reply: Value, deadline: Instant) -> bool {
+        // Ours, and one in the copy each thread holds.
+        if Arc::strong_count(&self.posting) > REPLIES_AT_ONCE {
             return false;
         }
-        let (mut http, posting) = (self.clone(), posting.clone());
+        let mut http = self.clone();
         let started = std::thread::Builder::new().name("mcp-reply".into()).spawn(move || {
             if let Err(e) = http.post(&reply, deadline.min(Instant::now() + REPLY_WAIT), &|| false) {
                 log::warn!("The {} plugin didn't take the reply to its request: {}", http.name, e.message);
             }
-            drop(posting);
         });
         if let Err(e) = started {
             log::warn!("couldn't start a thread for a reply to a plugin: {e}");
@@ -574,7 +621,6 @@ impl Transport for Http {
         let event_stream = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream"));
         let unreadable =
             |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("The {} plugin's answer couldn't be read: {e}", self.name));
-        let posting = Arc::new(());
         let mut warned = false;
         let late = || ToolError::new(ErrorCode::TimedOut, "no answer in time");
         let mut body = resp.into_body();
@@ -605,7 +651,7 @@ impl Transport for Http {
                         return Ok(m);
                     }
                     if let Some(reply) = reply_to(&m)
-                        && !self.post_reply(reply, deadline, &posting)
+                        && !self.post_reply(reply, deadline)
                         && !std::mem::replace(&mut warned, true)
                     {
                         log::warn!("The {} plugin isn't taking the replies to its requests.", self.name);
@@ -1030,6 +1076,35 @@ mod tests {
             assert_eq!(err.code, code, "{err:?}");
             assert!(started.elapsed() < Duration::from_secs(if cancel { 2 } else { 5 }), "took {:?}", started.elapsed());
         }
+    }
+
+    /// A call cancelled while its line waits behind others for a server that isn't reading is
+    /// withdrawn: once the server reads again, it gets neither that call nor a notice naming it.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_cancelled_before_it_is_written_is_withdrawn() {
+        let script = r#"read -r init; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r ready; sleep 2; while read -r line; do case "$line" in *marker*|*'"requestId":3'*) echo "got $line" >&2;; *last*) echo '{"jsonrpc":"2.0","id":4,"result":{}}';; esac; done"#;
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script.into()], env: BTreeMap::new(), cwd: None };
+        let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
+        // The first call fills the server's input, so the second waits behind it.
+        for text in ["a".repeat(256 * 1024), "marker".into()] {
+            let started = Instant::now();
+            let err = c.call_tool("wait", json!({"text": text}), Duration::from_secs(10), &|| started.elapsed() > Duration::from_millis(100)).err().unwrap();
+            assert_eq!(err.code, ErrorCode::Cancelled, "{err:?}");
+        }
+        c.call_tool("last", json!({}), Duration::from_secs(20), &|| false).unwrap();
+        let printed = c.transport.stop_for_output().unwrap();
+        assert!(!printed.contains("got"), "{printed}");
+    }
+
+    /// Replies still being posted for one call count against the next one's.
+    #[test]
+    fn replies_at_once_are_limited_across_calls() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = http_to(&format!("http://{}/mcp", listener.local_addr().unwrap()));
+        // Nothing accepts these connections, so every post stays open.
+        let posted = (0..REPLIES_AT_ONCE + 5).filter(|_| http.post_reply(json!({}), soon(Duration::from_secs(5)))).count();
+        assert_eq!(posted, REPLIES_AT_ONCE);
     }
 
     /// A remote server that is slow to take our reply, and answers it with an error and another
