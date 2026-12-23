@@ -2100,12 +2100,12 @@ fn real_pictures_reach_each_api_whole_and_in_their_place() {
         ("blue.webp", ImageFormat::WebP, [20, 20, 220]),
         ("yellow.gif", ImageFormat::Gif, [220, 220, 20]),
     ];
-    let picture = |i: usize| {
-        let (name, format, colour) = kinds[i];
+    let files = kinds.map(|(_, format, colour)| {
         let mut file = std::io::Cursor::new(Vec::new());
         image::DynamicImage::from(image::RgbImage::from_pixel(16, 16, image::Rgb(colour))).write_to(&mut file, format).unwrap();
-        Block::image(name, &file.into_inner()).unwrap()
-    };
+        file.into_inner()
+    });
+    let picture = |i: usize| Block::image(kinds[i].0, &files[i]).unwrap();
     let text = |t: &str| Block::Text { text: t.into() };
     let user = |blocks| Msg { role: Speaker::User, blocks };
     // What a picture's bytes hold, in the words `expected` uses.
@@ -2115,7 +2115,9 @@ fn real_pictures_reach_each_api_whole_and_in_their_place() {
         assert_eq!(format.to_mime_type(), media_type);
         let pixel = image::load_from_memory_with_format(&bytes, format).unwrap().to_rgb8().get_pixel(8, 8).0;
         let near = |c: [u8; 3]| c.iter().zip(pixel).all(|(a, b)| a.abs_diff(b) <= 8);
-        kinds.iter().find(|(_, f, colour)| *f == format && near(*colour)).unwrap_or_else(|| panic!("{format:?} {pixel:?}")).0.to_string()
+        let i = kinds.iter().position(|(_, f, colour)| *f == format && near(*colour)).unwrap_or_else(|| panic!("{format:?} {pixel:?}"));
+        assert!(bytes == files[i], "{} is not whole", kinds[i].0);
+        kinds[i].0.to_string()
     };
 
     // Saved with two of the pictures and resumed, so only their names are left; the other two are new.
