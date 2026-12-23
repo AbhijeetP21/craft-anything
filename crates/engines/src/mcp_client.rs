@@ -10,8 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::process::ChildStdin;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 /// The protocol version we ask for; servers may answer with an older one they support.
@@ -20,6 +19,8 @@ const PROTOCOL: &str = "2025-06-18";
 const METHOD_NOT_FOUND: i32 = -32601;
 /// How long a remote server may take to accept our reply to a request of its own.
 const REPLY_WAIT: Duration = Duration::from_secs(30);
+/// Replies waiting for a server to take them; more than this are dropped, as it isn't taking any.
+const REPLY_QUEUE: usize = 256;
 /// Largest single message we accept from a server.
 const MAX_LINE: usize = 16 * 1024 * 1024;
 
@@ -199,6 +200,12 @@ fn answers(msg: &Value, id: u64) -> bool {
     msg.get("id").and_then(Value::as_u64) == Some(id) && (msg.get("result").is_some() || msg.get("error").is_some())
 }
 
+/// How long a server may take to accept the notification `msg`. A cancellation is best effort and
+/// the caller waits for it, so it gets a short budget.
+fn notice_budget(msg: &Value) -> Duration {
+    Duration::from_secs(if msg["method"] == "notifications/cancelled" { 2 } else { 30 })
+}
+
 /// The reply to a request the server sends us, or `None` when `msg` isn't one. A server may ask
 /// whether we're still there (`ping`) at any time, and may wait for the reply before it goes on
 /// with our call. We declare no capabilities, so anything else (roots, sampling, elicitation) is
@@ -216,7 +223,9 @@ fn reply_to(msg: &Value) -> Option<Value> {
 struct Stdio {
     name: String,
     process: RunningProcess,
-    stdin: ChildStdin,
+    /// To the thread that writes to the server's input, since a server that doesn't read blocks a
+    /// write: each line, and who wants to know how it went.
+    input: SyncSender<(String, Option<Sender<std::io::Result<()>>>)>,
     lines: Receiver<String>,
 }
 
@@ -241,8 +250,50 @@ impl Stdio {
             p = p.cwd(dir);
         }
         let mut process = p.spawn()?;
-        let stdin = process.take_stdin().ok_or_else(|| ToolError::internal(format!("the {name} plugin has no input pipe")))?;
-        Ok(Stdio { name: name.to_string(), process, stdin, lines })
+        let mut stdin = process.take_stdin().ok_or_else(|| ToolError::internal(format!("the {name} plugin has no input pipe")))?;
+        let (input, to_write) = sync_channel::<(String, Option<Sender<std::io::Result<()>>>)>(REPLY_QUEUE);
+        std::thread::Builder::new()
+            .name("mcp-stdin".into())
+            .spawn(move || {
+                for (line, done) in to_write {
+                    let written = stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush());
+                    if let Some(done) = done {
+                        let _ = done.send(written);
+                    }
+                }
+            })
+            .map_err(|e| ToolError::internal(format!("couldn't start a thread to write to the {name} plugin: {e}")))?;
+        Ok(Stdio { name: name.to_string(), process, input, lines })
+    }
+
+    /// Write `msg` to the server, waiting for it to be taken until `deadline`, a cancellation or
+    /// the server's end.
+    fn send(&mut self, msg: &Value, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<(), ToolError> {
+        let (done, written) = channel();
+        let mut next = Some((format!("{msg}\n"), Some(done)));
+        loop {
+            if let Some(line) = next.take()
+                && let Err(TrySendError::Full(line)) = self.input.try_send(line)
+            {
+                next = Some(line);
+            }
+            let sent = match written.recv_timeout(Duration::from_millis(if next.is_some() { 20 } else { 200 })) {
+                Ok(sent) => sent,
+                Err(RecvTimeoutError::Disconnected) => Err(std::io::ErrorKind::BrokenPipe.into()),
+                Err(RecvTimeoutError::Timeout) if cancelled() => return Err(ToolError::cancelled()),
+                Err(RecvTimeoutError::Timeout) if self.process.is_finished() => return Err(self.exited()),
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    return Err(ToolError::new(ErrorCode::TimedOut, format!("The {} plugin didn't take a message in time.", self.name)));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+            };
+            // A write fails when the server has already exited: say what it printed instead.
+            // The supervisor may not have published the exit yet, so wait for it a moment.
+            if sent.is_err() && self.process.wait_timeout(Duration::from_millis(500)).is_some() {
+                return Err(self.exited());
+            }
+            return sent.map_err(|e| ToolError::new(ErrorCode::EngineMissing, format!("The {} plugin stopped: {e}", self.name)));
+        }
     }
 
     /// The server is gone: its exit code and the end of what it printed, when the run has them.
@@ -272,23 +323,11 @@ impl Transport for Stdio {
     }
 
     fn notify(&mut self, msg: &Value) -> Result<(), ToolError> {
-        let mut line = msg.to_string();
-        line.push('\n');
-        let sent = self
-            .stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| self.stdin.flush())
-            .map_err(|e| ToolError::new(ErrorCode::EngineMissing, format!("The {} plugin stopped: {e}", self.name)));
-        // A write fails when the server has already exited: say what it printed instead.
-        // The supervisor may not have published the exit yet, so wait for it a moment.
-        if sent.is_err() && self.process.wait_timeout(Duration::from_millis(500)).is_some() {
-            return Err(self.exited());
-        }
-        sent
+        self.send(msg, Instant::now() + notice_budget(msg), &|| false)
     }
 
     fn request(&mut self, msg: &Value, id: u64, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolError> {
-        self.notify(msg)?;
+        self.send(msg, deadline, cancelled)?;
         loop {
             if cancelled() {
                 return Err(ToolError::cancelled());
@@ -308,11 +347,12 @@ impl Transport for Stdio {
             if answers(&msg, id) {
                 return Ok(msg);
             }
-            // A server that has exited can't take our reply, but may have answered the call first.
+            // Not waited for: a server that has exited or doesn't read can't take our reply, but may
+            // have answered the call.
             if let Some(reply) = reply_to(&msg)
-                && let Err(e) = self.notify(&reply)
+                && self.input.try_send((format!("{reply}\n"), None)).is_err()
             {
-                log::warn!("The {} plugin didn't take the reply to its request: {}", self.name, e.message);
+                log::warn!("The {} plugin isn't taking the replies to its requests.", self.name);
             }
         }
     }
@@ -391,8 +431,8 @@ impl Http {
     /// and until `deadline` at most. The call goes on reading its answer meanwhile, so a server
     /// slow to take a reply can't use up the call's time or hold up its cancellation. A reply that
     /// isn't taken is only logged, and what the server answers to one doesn't change the session.
-    fn replier(&self, deadline: Instant) -> Result<Sender<Value>, ToolError> {
-        let (tx, replies) = channel::<Value>();
+    fn replier(&self, deadline: Instant) -> std::io::Result<SyncSender<Value>> {
+        let (tx, replies) = sync_channel::<Value>(REPLY_QUEUE);
         let mut http = self.clone();
         let session = self.session.clone();
         std::thread::Builder::new()
@@ -405,8 +445,7 @@ impl Http {
                     }
                 }
             })
-            .map_err(|e| ToolError::internal(format!("couldn't start a thread for replies to a plugin: {e}")))?;
-        Ok(tx)
+            .map(|_| tx)
     }
 
     /// POSTs `msg`, giving up at `deadline` across every redirect hop and before resending once
@@ -518,9 +557,7 @@ impl Http {
 impl Transport for Http {
     fn notify(&mut self, msg: &Value) -> Result<(), ToolError> {
         let method = msg.get("method").and_then(Value::as_str);
-        // A cancellation is best effort and the caller waits for it, so it gets a short budget.
-        let budget = if method == Some("notifications/cancelled") { Duration::from_secs(2) } else { Duration::from_secs(30) };
-        self.post(msg, Instant::now() + budget, &|| false)?;
+        self.post(msg, Instant::now() + notice_budget(msg), &|| false)?;
         if method == Some("notifications/initialized") {
             self.initialized = true;
         }
@@ -563,10 +600,13 @@ impl Transport for Http {
                         return Ok(m);
                     }
                     if let Some(reply) = reply_to(&m) {
+                        // Without a thread to post it, the reply is lost but the call goes on.
                         if replies.is_none() {
-                            replies = Some(self.replier(deadline)?);
+                            replies = self.replier(deadline).inspect_err(|e| log::warn!("couldn't start a thread for replies to a plugin: {e}")).ok();
                         }
-                        let _ = replies.as_ref().map(|r| r.send(reply));
+                        if replies.as_ref().is_some_and(|r| r.try_send(reply).is_err()) {
+                            log::warn!("The {} plugin isn't taking the replies to its requests.", self.name);
+                        }
                     }
                 }
                 data.clear();
@@ -960,6 +1000,34 @@ mod tests {
         let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
         let r = c.call_tool("wait", json!({}), Duration::from_secs(10), &|| false).unwrap();
         assert_eq!(content_text(&r), "done");
+    }
+
+    /// A local server that asks more than it reads the replies to, so its input fills up, still has
+    /// its answer to the call returned.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_kept_when_the_server_does_not_read_our_replies() {
+        let script = r#"read -r init; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r ready; read -r call; yes '{"jsonrpc":"2.0","id":"p-1","method":"ping"}' | head -n 5000; echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"done"}]}}'; exec sleep 60"#;
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script.into()], env: BTreeMap::new(), cwd: None };
+        let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
+        let r = c.call_tool("wait", json!({}), Duration::from_secs(10), &|| false).unwrap();
+        assert_eq!(content_text(&r), "done");
+    }
+
+    /// A call to a local server that doesn't read it ends at its deadline or when it is cancelled.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_the_server_does_not_read_ends_in_time() {
+        let script = r#"read -r init; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r ready; exec sleep 60"#;
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script.into()], env: BTreeMap::new(), cwd: None };
+        for (cancel, code) in [(true, ErrorCode::Cancelled), (false, ErrorCode::TimedOut)] {
+            let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
+            let started = Instant::now();
+            let cancelled = || cancel && started.elapsed() > Duration::from_millis(300);
+            let err = c.call_tool("wait", json!({"text": "a".repeat(1024 * 1024)}), Duration::from_secs(1), &cancelled).err().unwrap();
+            assert_eq!(err.code, code, "{err:?}");
+            assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        }
     }
 
     /// A remote server that is slow to take our reply, and answers it with an error and another
