@@ -1083,15 +1083,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_call_cancelled_before_it_is_written_is_withdrawn() {
-        let script = r#"read -r init; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r ready; sleep 2; while read -r line; do case "$line" in *marker*|*'"requestId":3'*) echo "got $line" >&2;; *last*) echo '{"jsonrpc":"2.0","id":4,"result":{}}';; esac; done"#;
-        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script.into()], env: BTreeMap::new(), cwd: None };
+        let script = r#"read -r init; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read -r ready; until [ -e go ]; do sleep 0.1; done; while read -r line; do case "$line" in *marker*|*'"requestId":3'*) echo "got $line" >&2;; *last*) echo '{"jsonrpc":"2.0","id":4,"result":{}}';; esac; done"#;
+        // The server reads on once this folder has a `go` file.
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = ServerCommand { command: "sh".into(), args: vec!["-c".into(), script.into()], env: BTreeMap::new(), cwd: Some(dir.path().into()) };
         let mut c = McpClient::start("demo", &cmd, Duration::from_secs(10)).unwrap();
         // The first call fills the server's input, so the second waits behind it.
         for text in ["a".repeat(256 * 1024), "marker".into()] {
-            let started = Instant::now();
-            let err = c.call_tool("wait", json!({"text": text}), Duration::from_secs(10), &|| started.elapsed() > Duration::from_millis(100)).err().unwrap();
+            // Counted from the first look, which comes before anything is sent.
+            let looked = std::cell::Cell::new(None);
+            let cancelled = || looked.replace(looked.get().or(Some(Instant::now()))).is_some_and(|at| at.elapsed() > Duration::from_millis(500));
+            let err = c.call_tool("wait", json!({"text": text}), Duration::from_secs(10), &cancelled).err().unwrap();
             assert_eq!(err.code, ErrorCode::Cancelled, "{err:?}");
         }
+        std::fs::write(dir.path().join("go"), "").unwrap();
         c.call_tool("last", json!({}), Duration::from_secs(20), &|| false).unwrap();
         let printed = c.transport.stop_for_output().unwrap();
         assert!(!printed.contains("got"), "{printed}");
