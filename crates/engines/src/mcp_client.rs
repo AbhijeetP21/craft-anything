@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -19,8 +20,10 @@ const PROTOCOL: &str = "2025-06-18";
 const METHOD_NOT_FOUND: i32 = -32601;
 /// How long a remote server may take to accept our reply to a request of its own.
 const REPLY_WAIT: Duration = Duration::from_secs(30);
-/// Replies waiting for a server to take them; more than this are dropped, as it isn't taking any.
+/// Replies waiting for a local server to read them; more than this are dropped, as it isn't reading.
 const REPLY_QUEUE: usize = 256;
+/// Replies being posted to a remote server at once; more than this are dropped, as it isn't taking any.
+const REPLIES_AT_ONCE: usize = 32;
 /// Largest single message we accept from a server.
 const MAX_LINE: usize = 16 * 1024 * 1024;
 
@@ -426,25 +429,26 @@ impl Http {
         builder
     }
 
-    /// A thread that posts our replies to the server's own requests, each as a message of its own
-    /// and until `deadline` at most. The call goes on reading its answer meanwhile, so a server
-    /// slow to take a reply can't use up the call's time or hold up its cancellation. A reply that
-    /// isn't taken is only logged, and what the server answers to one doesn't change the session.
-    fn replier(&self, deadline: Instant) -> std::io::Result<SyncSender<Value>> {
-        let (tx, replies) = sync_channel::<Value>(REPLY_QUEUE);
-        let mut http = self.clone();
-        let session = self.session.clone();
-        std::thread::Builder::new()
-            .name("mcp-replies".into())
-            .spawn(move || {
-                for reply in replies {
-                    http.session.clone_from(&session);
-                    if let Err(e) = http.post(&reply, deadline.min(Instant::now() + REPLY_WAIT), &|| false) {
-                        log::warn!("The {} plugin didn't take the reply to its request: {}", http.name, e.message);
-                    }
-                }
-            })
-            .map(|_| tx)
+    /// Posts our reply to one of the server's own requests, as a message of its own, on a thread
+    /// that holds a clone of `posting`. The call goes on reading its answer meanwhile, so a server
+    /// slow to take a reply can't use up the call's time, hold up its cancellation or delay the
+    /// other replies. A reply that isn't taken is only logged, and what the server answers to one
+    /// doesn't change the session. False when too many are still being posted.
+    fn post_reply(&self, reply: Value, deadline: Instant, posting: &Arc<()>) -> bool {
+        if Arc::strong_count(posting) > REPLIES_AT_ONCE {
+            return false;
+        }
+        let (mut http, posting) = (self.clone(), posting.clone());
+        let started = std::thread::Builder::new().name("mcp-reply".into()).spawn(move || {
+            if let Err(e) = http.post(&reply, deadline.min(Instant::now() + REPLY_WAIT), &|| false) {
+                log::warn!("The {} plugin didn't take the reply to its request: {}", http.name, e.message);
+            }
+            drop(posting);
+        });
+        if let Err(e) = started {
+            log::warn!("couldn't start a thread for a reply to a plugin: {e}");
+        }
+        true
     }
 
     /// POSTs `msg`, giving up at `deadline` across every redirect hop and before resending once
@@ -570,8 +574,7 @@ impl Transport for Http {
         let event_stream = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream"));
         let unreadable =
             |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("The {} plugin's answer couldn't be read: {e}", self.name));
-        // Started at the first request the server makes of us.
-        let mut replies = None;
+        let posting = Arc::new(());
         let mut warned = false;
         let late = || ToolError::new(ErrorCode::TimedOut, "no answer in time");
         let mut body = resp.into_body();
@@ -601,14 +604,11 @@ impl Transport for Http {
                     if answers(&m, id) {
                         return Ok(m);
                     }
-                    if let Some(reply) = reply_to(&m) {
-                        // Without a thread to post it, the reply is lost but the call goes on.
-                        if replies.is_none() {
-                            replies = self.replier(deadline).inspect_err(|e| log::warn!("couldn't start a thread for replies to a plugin: {e}")).ok();
-                        }
-                        if replies.as_ref().is_some_and(|r| r.try_send(reply).is_err()) && !std::mem::replace(&mut warned, true) {
-                            log::warn!("The {} plugin isn't taking the replies to its requests.", self.name);
-                        }
+                    if let Some(reply) = reply_to(&m)
+                        && !self.post_reply(reply, deadline, &posting)
+                        && !std::mem::replace(&mut warned, true)
+                    {
+                        log::warn!("The {} plugin isn't taking the replies to its requests.", self.name);
                     }
                 }
                 data.clear();
@@ -1046,6 +1046,11 @@ mod tests {
             call.write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":\"p-1\",\"method\":\"ping\"}\n\n").unwrap();
             let (mut reply, _) = listener.accept().unwrap();
             let request = drain_http_request(&mut reply);
+            // Nor does a reply wait for the one before it.
+            call.write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":\"p-2\",\"method\":\"ping\"}\n\n").unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            let second = drain_http_request(&mut second);
+            assert!(second.contains("p-2"), "{second}");
             call.write_all(b"data: {\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}\n\n").unwrap();
             // The reply is refused only once the call has its answer.
             let in_time = answer_read.recv_timeout(Duration::from_secs(3)).is_ok();
