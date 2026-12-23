@@ -414,7 +414,7 @@ impl Http {
             on_own_thread(move || {
                 let _ = tx.send(req.send(ureq::SendBody::from_owned_reader(sending)));
             })?;
-            let answer = received(&sent, cancelled).inspect_err(|_| self.withdrawn = unsent.withdraw() && hops == 0)?;
+            let answer = received(&sent, cancelled).inspect_err(|_| self.withdrawn = unsent.withdraw())?;
             let resp = answer.ok_or_else(|| ToolError::internal("the request's thread ended early"))?.map_err(|e| {
                 if matches!(e, ureq::Error::RequireHttpsOnly(_)) {
                     // This error carries the redirect URI, which can contain tokens or signed parameters.
