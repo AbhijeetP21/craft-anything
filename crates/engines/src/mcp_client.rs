@@ -532,6 +532,8 @@ impl Transport for Http {
         let event_stream = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/event-stream"));
         let unreadable =
             |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("The {} plugin's answer couldn't be read: {e}", self.name));
+        // Started at the first request the server makes of us.
+        let mut replies = None;
         let late = || ToolError::new(ErrorCode::TimedOut, "no answer in time");
         let mut body = resp.into_body();
         if !event_stream {
@@ -547,7 +549,6 @@ impl Transport for Http {
         // Server-sent events: `data:` lines make up each event; the one answering us ends it.
         let reader = std::io::BufReader::new(body.with_config().limit(MAX_LINE as u64).reader());
         let mut data = String::new();
-        let mut replies = None;
         for line in reader.lines() {
             if cancelled() {
                 return Err(ToolError::cancelled());
