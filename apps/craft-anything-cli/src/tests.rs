@@ -716,33 +716,33 @@ fn a_key_is_read_from_the_given_input() {
     assert_eq!(none.code, 2, "{}", none.err);
 }
 
-/// Standard output nobody reads for a while (a pager, a paused terminal): the first write after the
-/// build starts waits until the project under `projects` is ready.
+/// Standard output nobody reads for a while (a pager, a paused terminal): the write that says the
+/// build started lets the builder go on, and waits until the run under `projects` is over.
 #[cfg(unix)]
 struct ReadLate {
     projects: std::path::PathBuf,
+    /// The builder waits for this file, so the run can't end before that write.
+    go_on: std::path::PathBuf,
     text: Vec<u8>,
 }
 
 #[cfg(unix)]
 impl std::io::Write for ReadLate {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        use craft_anything_engine::workspace::{Status, Workspace};
         self.text.extend_from_slice(buf);
         if String::from_utf8_lossy(buf).contains("Building the first version") {
-            let ready = || {
-                std::fs::read_dir(&self.projects)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .any(|p| Workspace::open(&p.path()).is_ok_and(|w| w.manifest.status == Status::Ready))
+            // A run stops counting as building here once it has sent its last event and said it ended.
+            let building = || {
+                let projects = std::fs::read_dir(&self.projects).into_iter().flatten().flatten();
+                projects.map(|p| p.path()).any(|p| craft_anything_ai::rebuild::self_check::building_here(&p))
             };
+            assert!(building(), "the run is still going, so its end isn't among the events being printed");
+            std::fs::write(&self.go_on, "")?;
             let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while !ready() && std::time::Instant::now() < until {
+            while building() {
+                assert!(std::time::Instant::now() < until, "the run didn't end");
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            // The run ends just after it saves that.
-            std::thread::sleep(std::time::Duration::from_millis(500));
         }
         Ok(buf.len())
     }
@@ -760,22 +760,25 @@ fn a_rebuild_whose_output_is_read_late_still_says_how_it_ended() {
     use std::os::unix::fs::PermissionsExt;
     let (dir, cx) = sandbox();
     let claude = dir.path().join("claude");
+    let go_on = dir.path().join("go-on");
     let script = concat!(
         "#!/bin/sh\n",
         "case \"$1\" in --version) echo 'fake-claude 1.0'; exit 0;; --help) echo '--output-format stream-json'; exit 0;; esac\n",
         // Only in the project: the app also asks it other things, from the folder the test runs in.
-        "[ -f craft.json ] || exit 0\ncat >/dev/null\nmkdir -p app\necho '<h1>Hello</h1>' > app/index.html\n",
+        "[ -f craft.json ] || exit 0\ncat >/dev/null\n",
+        "i=0; while [ ! -f 'GO_ON' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n",
+        "mkdir -p app\necho '<h1>Hello</h1>' > app/index.html\n",
         "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fake\"}'\n",
         "echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"The page is written.\"}]}}'\n",
         "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1}'\n",
     );
-    std::fs::write(&claude, script).unwrap();
+    std::fs::write(&claude, script.replace("GO_ON", go_on.to_str().unwrap())).unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
     let added = invoke_in(&cx, &["ai", "add", "Claude Code", "--kind", "agent_cli", "--program", claude.to_str().unwrap()]);
     assert_eq!(added.code, 0, "{}", added.err);
 
     let projects = dir.path().join("made");
-    let mut out = ReadLate { projects: projects.clone(), text: Vec::new() };
+    let mut out = ReadLate { projects: projects.clone(), go_on, text: Vec::new() };
     let mut err = Vec::new();
     let args = ["craft-anything-cli", "rebuild", "-", "make a website", "--projects-dir", projects.to_str().unwrap(), "--rounds", "0", "--unattended"];
     let code = crate::run_in(args, &mut out, &mut err, cx);
