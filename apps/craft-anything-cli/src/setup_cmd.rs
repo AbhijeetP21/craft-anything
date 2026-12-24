@@ -68,6 +68,9 @@ fn plan_lines(plan: &craft_anything_setup::Plan) -> Vec<String> {
     for s in &plan.skills {
         let v = serde_json::to_value(s).unwrap_or(Value::Null);
         out.push(format!("[skill] {}", v["dir"].as_str().unwrap_or_default()));
+        for f in v["files"].as_array().into_iter().flatten().filter(|f| f["action"] != "already_current") {
+            out.push(format!("    [{}] {}", f["action"].as_str().unwrap_or_default(), f["path"].as_str().unwrap_or_default()));
+        }
     }
     for n in &plan.notes {
         out.push(format!("note: {n}"));

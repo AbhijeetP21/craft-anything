@@ -720,11 +720,19 @@ fn a_key_is_read_from_the_given_input() {
 /// standard error, and standard output is the result alone.
 #[test]
 fn setup_shows_the_changes_before_it_asks_in_json_too() {
-    let (_dir, cx) = sandbox();
+    let (dir, cx) = sandbox();
     let no = invoke_in(&with_input(&cx, "n\n"), &["setup", "--client", "claude_code"]);
     assert_eq!(json(&no)["status"], "needs_confirmation");
     let (shown, _) = no.err.split_once("Apply these").unwrap();
     assert!(shown.contains("[create] Claude Code") && shown.contains("mcpServers"), "{}", no.err);
+    // As many as the question says, the skill's files included.
+    let changes = shown.lines().filter(|l| l.trim_start().starts_with("[create] ")).count();
+    assert!(no.err.contains(&format!("Apply these {changes} changes?")) && shown.contains("SKILL.md"), "{}", no.err);
+    // Files that are already right aren't listed again.
+    assert_eq!(invoke_in(&cx, &["setup", "--client", "claude_code", "--yes"]).code, 0);
+    std::fs::remove_file(dir.path().join("home/.claude.json")).unwrap();
+    let again = invoke_in(&with_input(&cx, "n\n"), &["setup", "--client", "claude_code"]);
+    assert!(again.err.contains("Apply these 1 changes?") && !again.err.contains("SKILL.md"), "{}", again.err);
 }
 
 #[test]
