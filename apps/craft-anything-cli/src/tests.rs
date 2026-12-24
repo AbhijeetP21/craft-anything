@@ -766,13 +766,13 @@ fn a_rebuild_whose_output_is_read_late_still_says_how_it_ended() {
         "case \"$1\" in --version) echo 'fake-claude 1.0'; exit 0;; --help) echo '--output-format stream-json'; exit 0;; esac\n",
         // Only in the project: the app also asks it other things, from the folder the test runs in.
         "[ -f craft.json ] || exit 0\ncat >/dev/null\n",
-        "i=0; while [ ! -f 'GO_ON' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n",
+        "i=0; while [ ! -f \"${0%/*}/go-on\" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n",
         "mkdir -p app\necho '<h1>Hello</h1>' > app/index.html\n",
         "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fake\"}'\n",
         "echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"The page is written.\"}]}}'\n",
         "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1}'\n",
     );
-    std::fs::write(&claude, script.replace("GO_ON", go_on.to_str().unwrap())).unwrap();
+    std::fs::write(&claude, script).unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
     let added = invoke_in(&cx, &["ai", "add", "Claude Code", "--kind", "agent_cli", "--program", claude.to_str().unwrap()]);
     assert_eq!(added.code, 0, "{}", added.err);
